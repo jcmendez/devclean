@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""devclean — find and interactively delete stale dev artifacts and home caches."""
+
+from __future__ import annotations
+import argparse
+import curses
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+
+# ─── Artifact names to find by scanning project dirs ─────────────────────────
+
+PROJECT_ARTIFACTS: dict[str, str] = {
+    "node_modules":   "JS deps",
+    ".venv":          "Python venv",
+    "venv":           "Python venv",
+    ".tox":           "Python tox",
+    ".pytest_cache":  "pytest",
+    ".mypy_cache":    "mypy",
+    ".ruff_cache":    "ruff",
+    ".hypothesis":    "hypothesis",
+    "__pycache__":    "py cache",
+    "target":         "Rust/Java",
+    ".gradle":        "Gradle",
+    "vendor":         "Go/PHP vendor",
+    ".next":          "Next.js",
+    ".nuxt":          "Nuxt.js",
+    ".dart_tool":     "Flutter",
+    ".pub-cache":     "Dart pub",
+    "build":          "build",
+    "dist":           "dist",
+    ".eggs":          "py eggs",
+}
+
+# Dirs to never recurse into during scanning (but not artifact targets themselves)
+PRUNE_DIRS = {
+    "Library", "Applications", ".Trash", ".nix-profile",
+    ".cargo", ".gradle", ".npm", ".yarn", ".m2", ".bun",
+    ".local", ".cache", ".config", ".ssh", ".gnupg",
+}
+
+# ─── Fixed home-level caches (always shown regardless of project age) ─────────
+
+HOME_CACHES: list[tuple[str, str]] = [
+    ("~/.npm/_cacache",              "npm cache"),
+    ("~/.yarn/cache",                "Yarn cache"),
+    ("~/.pnpm-store",                "pnpm store"),
+    ("~/.bun/install/cache",         "Bun cache"),
+    ("~/.cache/pip",                 "pip cache"),
+    ("~/.cache/uv",                  "uv cache"),
+    ("~/.cache/pypoetry",            "Poetry cache"),
+    ("~/.gradle/caches",             "Gradle cache"),
+    ("~/.gradle/wrapper",            "Gradle wrapper"),
+    ("~/.m2/repository",             "Maven repo"),
+    ("~/.ivy2/cache",                "Ivy cache"),
+    ("~/.cargo/registry",            "Cargo registry"),
+    ("~/.cargo/git",                 "Cargo git deps"),
+    ("~/.pub-cache",                 "Dart pub cache"),
+    ("~/.cache/ms-playwright",       "Playwright"),
+    ("~/.cache/Cypress",             "Cypress"),
+    ("~/.cache/electron",            "Electron"),
+    ("~/.cache/electron-builder",    "electron-builder"),
+]
+
+
+# ─── Data model ───────────────────────────────────────────────────────────────
+
+@dataclass
+class Entry:
+    path: Path
+    kind: str
+    size_bytes: int
+    last_activity: datetime
+    is_home_cache: bool = False
+    selected: bool = False
+
+    def display_path(self) -> str:
+        try:
+            rel = self.path.relative_to(Path.home())
+            return "~/" + str(rel)
+        except ValueError:
+            return str(self.path)
+
+    def age_str(self) -> str:
+        if self.is_home_cache:
+            return "global"
+        days = (datetime.now() - self.last_activity).days
+        if days < 7:
+            return f"{days}d"
+        if days < 30:
+            return f"{days // 7}w"
+        if days < 365:
+            return f"{days // 30}mo"
+        y = days // 365
+        mo = (days % 365) // 30
+        return f"{y}y{mo}mo" if mo else f"{y}y"
+
+
+# ─── Utilities ────────────────────────────────────────────────────────────────
+
+def format_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024  # type: ignore[assignment]
+    return f"{n:.1f} PB"
+
+
+def get_dir_size(path: Path) -> int:
+    try:
+        r = subprocess.run(
+            ["du", "-sk", str(path)],
+            capture_output=True, text=True, timeout=120,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return int(r.stdout.split()[0]) * 1024
+    except Exception:
+        pass
+    # Pure-Python fallback
+    total = 0
+    try:
+        for e in os.scandir(path):
+            try:
+                if e.is_file(follow_symlinks=False):
+                    total += e.stat().st_size
+                elif e.is_dir(follow_symlinks=False):
+                    total += get_dir_size(Path(e.path))
+            except (PermissionError, OSError):
+                pass
+    except (PermissionError, OSError):
+        pass
+    return total
+
+
+def get_last_git_activity(artifact_path: Path) -> datetime | None:
+    """Walk up from artifact's parent to find a git repo, return last commit time."""
+    p = artifact_path.parent
+    for _ in range(6):
+        if (p / ".git").exists():
+            try:
+                r = subprocess.run(
+                    ["git", "-C", str(p), "log", "-1", "--format=%ct"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if r.returncode == 0 and r.stdout.strip():
+                    return datetime.fromtimestamp(int(r.stdout.strip()))
+            except Exception:
+                pass
+            return None
+        parent = p.parent
+        if parent == p:
+            break
+        p = parent
+    return None
+
+
+def get_last_activity(artifact_path: Path) -> datetime:
+    git_time = get_last_git_activity(artifact_path)
+    if git_time:
+        return git_time
+    try:
+        return datetime.fromtimestamp(artifact_path.stat().st_mtime)
+    except OSError:
+        return datetime.now()
+
+
+# ─── Scanning ─────────────────────────────────────────────────────────────────
+
+def scan_projects(roots: list[Path], min_age_days: int, min_size_bytes: int,
+                  status_cb=None) -> list[Entry]:
+    cutoff = datetime.now() - timedelta(days=min_age_days)
+    found: list[Entry] = []
+
+    for root in roots:
+        for dirpath, dirnames, _ in os.walk(str(root), followlinks=False):
+            p = Path(dirpath)
+            name = p.name
+
+            if name in PROJECT_ARTIFACTS:
+                if status_cb:
+                    status_cb(str(p))
+                size = get_dir_size(p)
+                activity = get_last_activity(p)
+                if size >= min_size_bytes and activity < cutoff:
+                    found.append(Entry(
+                        path=p,
+                        kind=PROJECT_ARTIFACTS[name],
+                        size_bytes=size,
+                        last_activity=activity,
+                    ))
+                dirnames.clear()
+                continue
+
+            # Don't recurse into system dirs or hidden dirs (except artifact dirs)
+            dirnames[:] = [
+                d for d in dirnames
+                if d in PROJECT_ARTIFACTS
+                or (not d.startswith(".") and d not in PRUNE_DIRS)
+            ]
+
+    return found
+
+
+def scan_home_caches(min_size_bytes: int, status_cb=None) -> list[Entry]:
+    found: list[Entry] = []
+    for path_str, kind in HOME_CACHES:
+        p = Path(path_str).expanduser()
+        if not p.exists():
+            continue
+        if status_cb:
+            status_cb(str(p))
+        size = get_dir_size(p)
+        if size >= min_size_bytes:
+            try:
+                mtime = datetime.fromtimestamp(p.stat().st_mtime)
+            except OSError:
+                mtime = datetime.now()
+            found.append(Entry(
+                path=p,
+                kind=kind,
+                size_bytes=size,
+                last_activity=mtime,
+                is_home_cache=True,
+            ))
+    return found
+
+
+# ─── TUI ──────────────────────────────────────────────────────────────────────
+
+def run_tui(entries: list[Entry]) -> list[Entry]:
+    selected = [False] * len(entries)
+
+    def _inner(stdscr: curses.window) -> None:
+        nonlocal selected
+        curses.curs_set(0)
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_GREEN,  -1)  # selected
+        curses.init_pair(2, curses.COLOR_CYAN,   -1)  # header / title
+        curses.init_pair(3, curses.COLOR_YELLOW, -1)  # footer
+        curses.init_pair(4, curses.COLOR_MAGENTA,-1)  # home cache marker
+
+        cursor = 0
+        offset = 0
+
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+
+            # ── Title ──
+            title = " devclean — stale artifacts & caches "
+            stdscr.addstr(0, 0, title.ljust(w)[:w],
+                          curses.color_pair(2) | curses.A_BOLD)
+
+            # ── Column header ──
+            path_w = max(20, w - 37)
+            hdr = f"  {'':3} {'TYPE':<13} {'PATH':<{path_w}} {'SIZE':>9}  {'AGE':>7}"
+            stdscr.addstr(1, 0, hdr[:w], curses.A_DIM)
+            stdscr.addstr(2, 0, ("─" * w)[:w])
+
+            vis = h - 5
+
+            # Scroll
+            if cursor < offset:
+                offset = cursor
+            elif cursor >= offset + vis:
+                offset = cursor - vis + 1
+
+            for i, entry in enumerate(entries[offset:offset + vis]):
+                idx = i + offset
+                y = i + 3
+                if y >= h - 2:
+                    break
+
+                is_cur = idx == cursor
+                chk = "[x]" if selected[idx] else "[ ]"
+                arrow = "▶" if is_cur else " "
+
+                dp = entry.display_path()
+                if len(dp) > path_w:
+                    dp = "…" + dp[-(path_w - 1):]
+
+                line = (f"{arrow} {chk} {entry.kind:<13}"
+                        f"{dp:<{path_w}} {format_size(entry.size_bytes):>9}  "
+                        f"{entry.age_str():>7}")
+
+                attr = curses.A_REVERSE if is_cur else curses.A_NORMAL
+                if selected[idx]:
+                    attr |= curses.color_pair(1)
+                elif entry.is_home_cache:
+                    attr |= curses.color_pair(4)
+                stdscr.addstr(y, 0, line[:w - 1], attr)
+
+            # ── Footer ──
+            n_sel = sum(selected)
+            total = sum(e.size_bytes for e, s in zip(entries, selected) if s)
+            stdscr.addstr(h - 2, 0, ("─" * w)[:w])
+            footer = (f" {n_sel}/{len(entries)} selected"
+                      f" | {format_size(total)} to free   "
+                      f"↑↓/jk · Space:toggle · a:all · d:delete · q:quit ")
+            stdscr.addstr(h - 1, 0, footer[:w - 1], curses.color_pair(3))
+            stdscr.refresh()
+
+            key = stdscr.getch()
+
+            if key in (ord('q'), ord('Q'), 27):
+                selected = [False] * len(entries)
+                return
+            elif key in (curses.KEY_UP, ord('k')):
+                cursor = max(0, cursor - 1)
+            elif key in (curses.KEY_DOWN, ord('j')):
+                cursor = min(len(entries) - 1, cursor + 1)
+            elif key == curses.KEY_PPAGE:
+                cursor = max(0, cursor - vis)
+            elif key == curses.KEY_NPAGE:
+                cursor = min(len(entries) - 1, cursor + vis)
+            elif key == curses.KEY_HOME:
+                cursor = 0
+            elif key == curses.KEY_END:
+                cursor = len(entries) - 1
+            elif key == ord(' '):
+                selected[cursor] = not selected[cursor]
+                cursor = min(len(entries) - 1, cursor + 1)
+            elif key in (ord('a'), ord('A')):
+                new_val = not all(selected)
+                selected = [new_val] * len(entries)
+            elif key in (ord('d'), ord('D'), 10, 13):
+                if any(selected):
+                    return
+
+    curses.wrapper(_inner)
+    return [e for e, s in zip(entries, selected) if s]
+
+
+# ─── Plain-text fallback ──────────────────────────────────────────────────────
+
+def run_plain(entries: list[Entry]) -> list[Entry]:
+    print(f"\n{'#':>3}  {'TYPE':<13} {'SIZE':>9}  {'AGE':>7}  PATH")
+    print("─" * 80)
+    for i, e in enumerate(entries, 1):
+        marker = " *" if e.is_home_cache else "  "
+        print(f"{i:>3}{marker} {e.kind:<13} {format_size(e.size_bytes):>9}"
+              f"  {e.age_str():>7}  {e.display_path()}")
+    grand = sum(e.size_bytes for e in entries)
+    print(f"\n{len(entries)} entries | {format_size(grand)} total  (* = home cache)\n")
+    print("Enter numbers to delete (e.g. 1 3 5), 'a' for all, or q to quit: ",
+          end="", flush=True)
+    ans = input().strip()
+    if not ans or ans.lower() == 'q':
+        return []
+    if ans.lower() == 'a':
+        return list(entries)
+    result = []
+    for tok in ans.split():
+        try:
+            n = int(tok)
+            if 1 <= n <= len(entries):
+                result.append(entries[n - 1])
+        except ValueError:
+            pass
+    return result
+
+
+# ─── Deletion ─────────────────────────────────────────────────────────────────
+
+def delete_entries(to_delete: list[Entry], dry_run: bool) -> None:
+    if not to_delete:
+        print("Nothing selected.")
+        return
+
+    total = sum(e.size_bytes for e in to_delete)
+    noun = "directory" if len(to_delete) == 1 else "directories"
+    print(f"\nWill delete {len(to_delete)} {noun} ({format_size(total)}):\n")
+    for e in to_delete:
+        print(f"  {format_size(e.size_bytes):>9}  {e.display_path()}")
+
+    if dry_run:
+        print("\n[dry-run] Nothing deleted.")
+        return
+
+    print(f"\nProceed? [y/N] ", end="", flush=True)
+    if input().strip().lower() != 'y':
+        print("Aborted.")
+        return
+
+    freed = 0
+    errors = 0
+    for e in to_delete:
+        try:
+            shutil.rmtree(e.path)
+            freed += e.size_bytes
+            print(f"  deleted  {e.display_path()}")
+        except Exception as ex:
+            print(f"  error    {e.display_path()}: {ex}")
+            errors += 1
+
+    msg = f"\nFreed {format_size(freed)}."
+    if errors:
+        msg += f"  ({errors} error{'s' if errors > 1 else ''})"
+    print(msg)
+
+
+# ─── Main ─────────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="devclean",
+        description="Find and delete stale dev artifact dirs and home caches.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  devclean                          # scan ~/Development + home caches\n"
+            "  devclean ~/work ~/side-projects   # scan custom dirs + home caches\n"
+            "  devclean --days 90 --min-size 100\n"
+            "  devclean --no-home-caches         # project artifacts only\n"
+            "  devclean --dry-run\n"
+        ),
+    )
+    parser.add_argument("dirs", nargs="*", metavar="DIR",
+                        help="Project dirs to scan (default: ~/Development)")
+    parser.add_argument("--days", type=int, default=60, metavar="N",
+                        help="Min project inactivity in days (default: 60)")
+    parser.add_argument("--min-size", type=float, default=50, metavar="MB",
+                        help="Min size in MB to include (default: 50)")
+    parser.add_argument("--no-home-caches", action="store_true",
+                        help="Skip scanning home-level caches")
+    parser.add_argument("--no-tui", action="store_true",
+                        help="Use plain numbered list instead of TUI")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Show what would be deleted without deleting")
+    args = parser.parse_args()
+
+    # Resolve scan roots
+    if args.dirs:
+        roots = [Path(d).expanduser().resolve() for d in args.dirs]
+    else:
+        dev = Path.home() / "Development"
+        roots = [dev] if dev.is_dir() else []
+
+    for r in roots:
+        if not r.is_dir():
+            sys.exit(f"error: not a directory: {r}")
+
+    min_size_bytes = int(args.min_size * 1024 * 1024)
+
+    # ── Spinner/status ──
+    spinner = "|/-\\"
+    spin_i = 0
+
+    def status(msg: str) -> None:
+        nonlocal spin_i
+        s = spinner[spin_i % 4]
+        spin_i += 1
+        trimmed = msg[-68:] if len(msg) > 68 else msg
+        print(f"\r{s} {trimmed:<68}", end="", flush=True)
+
+    entries: list[Entry] = []
+
+    if roots:
+        root_str = ", ".join(str(r) for r in roots)
+        print(f"Scanning {root_str}  (age > {args.days}d, size > {args.min_size:.0f} MB) ...")
+        project_entries = scan_projects(roots, args.days, min_size_bytes, status)
+        entries.extend(project_entries)
+        print(f"\r  {len(project_entries)} project artifact(s) found.{' ' * 50}")
+
+    if not args.no_home_caches:
+        print("Checking home caches ...")
+        cache_entries = scan_home_caches(min_size_bytes, status)
+        entries.extend(cache_entries)
+        print(f"\r  {len(cache_entries)} home cache(s) above {args.min_size:.0f} MB.{' ' * 50}")
+
+    if not entries:
+        print("Nothing found matching the criteria.")
+        return
+
+    # Sort by size descending
+    entries.sort(key=lambda e: e.size_bytes, reverse=True)
+
+    grand_total = sum(e.size_bytes for e in entries)
+    print(f"\n{len(entries)} entries | {format_size(grand_total)} total reclaimable\n")
+
+    # ── Select ──
+    use_tui = not args.no_tui and sys.stdin.isatty() and sys.stdout.isatty()
+    if use_tui:
+        try:
+            to_delete = run_tui(entries)
+        except Exception as exc:
+            print(f"TUI unavailable ({exc}), falling back to plain mode.")
+            to_delete = run_plain(entries)
+    else:
+        to_delete = run_plain(entries)
+
+    delete_entries(to_delete, args.dry_run)
+
+
+if __name__ == "__main__":
+    main()
